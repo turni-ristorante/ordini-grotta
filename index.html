@@ -255,6 +255,7 @@ $('#btn-login').onclick = async () => {
   if(isMgr()) svuotaCestinoVecchio();
   vistaOrdini();
   if(vedeListino()) avvisaLibere();   // segnala i prodotti fuori anagrafica da valutare
+  if(isOp()) mostraNovitaReparto();   // riassunti fine ordini/scarichi non ancora visti
 };
 async function contaLibereDaValutare(){
   const { data } = await sb.from('ord_righe').select('id').eq('libera',true).eq('valutata',false).gt('quantita',0);
@@ -332,7 +333,6 @@ document.addEventListener('click', e=>{ if(e.target && e.target.id==='btn-top') 
 function menu(){
   const v=[['ordini','📋 Ordini'],
     ['archivio','🔎 Archivio ordini'],
-    vedeListino()?['andamento','📈 Andamento economico']:null,
     vedeListino()?['valutare','🆕 Prodotti da valutare']:null,
     ['cestino','🗑 Cestino'],['anagrafica','📖 Anagrafica articoli'],
     vedeListino()?['fornitori','🚚 Fornitori']:null,
@@ -344,7 +344,7 @@ function menu(){
       chiudiModal();
       if(b.dataset.go==='logout'){ await uscita(); dimenticaCodice(); location.reload(); return; }
       await uscita();
-      ({ordini:vistaOrdini, archivio:vistaArchivio, andamento:vistaAndamento, valutare:vistaDaValutare, cestino:vistaCestino,
+      ({ordini:vistaOrdini, archivio:vistaArchivio, valutare:vistaDaValutare, cestino:vistaCestino,
         anagrafica:vistaAnagrafica, fornitori:vistaFornitori, chip:vistaChip, um:vistaUM, utenti:vistaUtenti})[b.dataset.go]();
     }));
 }
@@ -374,9 +374,11 @@ async function vistaOrdini(){
 
   $('#main').innerHTML = `<button class="btn full" id="btn-new" style="margin-bottom:8px">＋ Nuovo ordine</button>`
     + (vedeListino()?`<button class="btn ghost full" id="btn-exp" style="margin-bottom:12px">📄 Esporta ordini per fornitore</button>`:'')
+    + (isOp()?`<button class="btn ghost full hide" id="btn-novita" style="margin-bottom:12px">🔔 Novità <span class="nov-n" style="background:var(--viola);color:#fff;border-radius:999px;padding:1px 8px;font-size:12px;margin-left:4px">0</span></button>`:'')
     + lista;
   $('#btn-new').onclick = nuovoOrdine;
   if(vedeListino()) $('#btn-exp').onclick = vistaExport;
+  if(isOp()) refreshNovitaBanner();
   $('#main').querySelectorAll('[data-o]').forEach(c=>c.onclick=()=>apriOrdine(S.ordini.find(o=>o.id==c.dataset.o)));
 }
 
@@ -975,7 +977,7 @@ async function fineOrdini(){
   const varia = Object.values(S.righe).filter(r=>r.qta_richiesta!=null && Number(r.qta_richiesta)!==Number(r.quantita||0));
   const rep = { generato_il:new Date().toISOString(), da:S.user.nome, totale_richiesti:tot,
                 non_ordinati:manc.map(r=>({nome:r.nome_snapshot,q:r.quantita,um:r.qta_um})),
-                variazioni:varia.map(r=>({nome:r.nome_snapshot, richiesta:r.qta_richiesta, finale:r.quantita, um:r.qta_um, da:r.qta_modif_da})) };
+                variazioni:varia.map(r=>({nome:r.nome_snapshot, richiesta:r.qta_richiesta, finale:r.quantita, um:r.qta_um, da:r.qta_modif_da, motivo:r.nota_acquisti||null})) };
   modal('Fine ordini · '+titoloOrdine(S.ordine),
     `<p class="muted" style="margin:0 0 12px">${tot} articoli richiesti · <b style="color:${manc.length?'var(--warn)':'var(--acc)'}">${manc.length} non ordinati</b></p>
      ${manc.length?manc.map(rip).join(''):'<div class="card" style="text-align:center;color:var(--acc)"><b>Tutto ordinato.</b></div>'}
@@ -999,9 +1001,12 @@ async function fineScarichi(){
   await ricaricaRighe();
   const manc = Object.values(S.righe).filter(r=>r.ordinato && !r.consegnato);
   const nonOrd = Object.values(S.righe).filter(r=>r.quantita>0 && !r.ordinato);
+  const umMatch = r => !r.ric_um || r.ric_um===r.qta_um;
+  const parz = Object.values(S.righe).filter(r=>r.ordinato && Number(r.ricevuto||0)>0 && umMatch(r) && Number(r.ricevuto)<Number(r.quantita||0));
   const tot = Object.values(S.righe).filter(r=>r.ordinato).length;
   const rep = { generato_il:new Date().toISOString(), da:S.user.nome, totale_ordinati:tot,
                 non_consegnati:manc.map(r=>({nome:r.nome_snapshot,q:r.quantita,um:r.qta_um})),
+                parziali:parz.map(r=>({nome:r.nome_snapshot, ordinato:r.quantita, arrivato:r.ricevuto, um:r.qta_um})),
                 mai_ordinati:nonOrd.map(r=>({nome:r.nome_snapshot,q:r.quantita,um:r.qta_um})) };
   modal('Fine scarichi · '+titoloOrdine(S.ordine),
     `<p class="muted" style="margin:0 0 12px">${tot} articoli ordinati · <b style="color:${manc.length?'var(--warn)':'var(--acc)'}">${manc.length} non consegnati</b></p>
@@ -1017,6 +1022,79 @@ async function fineScarichi(){
         S.ordine.stato='chiuso'; chiudiModal(); renderOrdine(); toast('Scarichi chiusi');
       };
     });
+}
+
+/* ---------------- NOVITÀ PER IL REPARTO (riassunti fine ordini/scarichi) ---------------- */
+async function novitaReparto(){
+  const sett = settoriUtente();
+  if(!sett.length) return [];
+  const { data } = await sb.from('ord_ordini').select('*').in('settore',sett).is('eliminato_il',null).order('data',{ascending:false});
+  const out=[];
+  (data||[]).forEach(o=>{
+    if(o.report_ordini && !o.report_ordini_visto_il)     out.push({o, tipo:'ordini',   rep:o.report_ordini});
+    if(o.report_scarichi && !o.report_scarichi_visto_il) out.push({o, tipo:'scarichi', rep:o.report_scarichi});
+  });
+  return out;
+}
+function aggiornaBadgeNovita(n){
+  const b=document.getElementById('btn-novita');
+  if(b){ b.classList.toggle('hide', !n); const s=b.querySelector('.nov-n'); if(s) s.textContent=n; }
+}
+async function refreshNovitaBanner(){
+  const items = await novitaReparto();
+  aggiornaBadgeNovita(items.length);
+  const b=document.getElementById('btn-novita');
+  if(b) b.onclick=()=>{ if(items.length) apriNovita(items); };
+}
+async function mostraNovitaReparto(){
+  const items = await novitaReparto();
+  aggiornaBadgeNovita(items.length);
+  if(items.length) apriNovita(items);
+}
+function rigaVariazione(v){
+  const col = v.finale>v.richiesta ? 'var(--ord)' : (v.finale<v.richiesta ? 'var(--warn)' : 'var(--mut)');
+  return `<div class="card" style="box-shadow:inset 3px 0 0 var(--ord);margin-bottom:8px">
+    <div style="font-weight:600">${esc(v.nome)}</div>
+    <div style="font-size:13px;margin-top:3px">chiesto <b>${v.richiesta} ${esc(v.um||'')}</b> → ordinato <b style="color:${col}">${v.finale} ${esc(v.um||'')}</b></div>
+    ${v.motivo?`<div style="margin-top:6px;background:var(--viola-soft,#F2EAEF);border-radius:8px;padding:7px 9px;font-size:12.5px;color:var(--viola)">✎ Dagli acquisti: ${esc(v.motivo)}</div>`:''}
+  </div>`;
+}
+function rigaMancante(m, parziale){
+  return `<div class="card" style="box-shadow:inset 3px 0 0 var(--warn);margin-bottom:8px">
+    <div style="font-weight:600">${esc(m.nome)} <span class="badge b-warn">${parziale?'parziale':'non arrivato'}</span></div>
+    <div style="font-size:13px;margin-top:3px;color:var(--warn);font-weight:600">${parziale
+      ? `ordinati ${m.ordinato} ${esc(m.um||'')} → arrivati ${m.arrivato} ${esc(m.um||'')}`
+      : `ordinati ${m.q} ${esc(m.um||'')} → non consegnati`}</div></div>`;
+}
+function apriNovita(items){
+  let h='';
+  items.forEach(it=>{
+    const tit = (it.tipo==='ordini' ? '📋 Ordini chiusi dagli acquisti' : '📦 Scarichi — cosa manca')
+      + ` <span class="muted" style="font-weight:500;font-size:12px">${esc(titoloOrdine(it.o))}</span>`;
+    h += `<h3 style="margin:14px 0 8px;font-size:13.5px;color:${it.tipo==='ordini'?'var(--ord)':'var(--warn)'}">${tit}</h3>`;
+    if(it.tipo==='ordini'){
+      const vv=(it.rep.variazioni||[]).filter(v=>Number(v.finale||0)!==Number(v.richiesta||0));
+      const no=it.rep.non_ordinati||[];
+      if(!vv.length && !no.length) h+='<div class="muted" style="margin-bottom:8px">Nessuna modifica rispetto alla richiesta.</div>';
+      h+=vv.map(rigaVariazione).join('');
+      h+=no.map(n=>`<div class="card" style="box-shadow:inset 3px 0 0 var(--ord);margin-bottom:8px"><div style="font-weight:600">${esc(n.nome)} <span class="badge b-ord">non ordinato</span></div><div class="muted" style="font-size:13px;margin-top:3px">chiesto ${n.q} ${esc(n.um||'')} · non inserito in questo ordine</div></div>`).join('');
+    } else {
+      const pa=it.rep.parziali||[], nc=it.rep.non_consegnati||[];
+      if(!pa.length && !nc.length) h+='<div class="muted" style="margin-bottom:8px">Tutto consegnato.</div>';
+      h+=pa.map(m=>rigaMancante(m,true)).join('');
+      h+=nc.map(m=>rigaMancante(m,false)).join('');
+    }
+  });
+  modal('🔔 Novità', h + `<button class="btn full" id="nov-ok" style="margin-top:14px">✓ Ho visto</button>`, sh=>{
+    sh.querySelector('#nov-ok').onclick=async()=>{
+      const now=new Date().toISOString();
+      for(const it of items){
+        const campo = it.tipo==='ordini' ? 'report_ordini_visto_il' : 'report_scarichi_visto_il';
+        await sb.from('ord_ordini').update({[campo]:now}).eq('id',it.o.id);
+      }
+      aggiornaBadgeNovita(0); chiudiModal(); toast('Novità segnate come viste');
+    };
+  });
 }
 
 /* ---------------- FILTRI E CATEGORIE (chip) ---------------- */
@@ -1432,7 +1510,7 @@ async function vistaExport(){
       if(!righe.length){ alert('Nessun articolo selezionato per l\'esportazione.'); return; }
       const selIds = righe.map(r=>r.id);
       const daAssegnare=righe.filter(r=>!fornitoreDiRiga(r, S.articoli.find(x=>x.id===r.articolo_id)));
-      const lancia=(rr)=> fmt==='unico' ? exportUnico(ordiniSel, rr) : exportSeparato(ordiniSel, rr);
+      const lancia=(rr)=> vistaRiepilogoExport(ordiniSel, rr, fmt);
       if(daAssegnare.length) assegnaFornitori(daAssegnare, async()=>{
         const { data:d2 } = await sb.from('ord_righe').select('*').in('ordine_id',ids);
         lancia((d2||[]).filter(r=>selIds.includes(r.id)));
@@ -1474,6 +1552,93 @@ async function vistaExport(){
     }
   };
 }
+
+/* ====== NUOVO EXPORT: riepilogo per fornitore, modificabile, con stato e disallineamento ====== */
+async function vistaRiepilogoExport(ordini, righe, fmt){
+  S.view='riepilogo'; $('#savebar').classList.add('hide'); $('#btn-back').classList.remove('hide'); $('#sector-tabs').innerHTML='';
+  $('#h-title').textContent='Riepilogo export';
+  $('#h-sub').textContent = fmt==='unico' ? 'PDF unico per fornitore · correggi e invia' : 'Separati per reparto · correggi e invia';
+  S.expR = {}; righe.forEach(r=>{ S.expR[r.id]=r; });
+  S.expOrdini = ordini; S.expFmt = fmt; S.expOpen = S.expOpen || {};
+  renderRiep();
+}
+function raggruppaRiep(){
+  const g={};
+  Object.values(S.expR).forEach(r=>{
+    const a=S.articoli.find(x=>x.id===r.articolo_id);
+    const f=fornitoreDiRiga(r,a)||'Senza fornitore';
+    const k=S.expFmt==='unico' ? f : (r.settore+'||'+f);
+    (g[k]=g[k]||{key:k, forn:f, settore:S.expFmt==='unico'?null:r.settore, voci:[]}).voci.push({r,a});
+  });
+  return g;
+}
+function renderRiep(){
+  const g=raggruppaRiep(); const chiavi=Object.keys(g).sort();
+  const umBase=[...new Set([...(S.um||[]), 'Cassa','Bt','Mazzo'])];
+  $('#main').innerHTML = chiavi.map(k=>{
+    const gr=g[k], voci=gr.voci;
+    const esport = voci.filter(v=>v.r.esportato_il);
+    const disall = voci.some(v=>v.r.da_riesportare);
+    const stato = esport.length===0 ? 'boz' : (disall?'dis':'inv');
+    const chip = stato==='boz' ? '<span class="badge b-clo">Bozza</span>'
+              : stato==='dis' ? '<span class="badge b-warn">da reinviare</span>'
+              : '<span class="badge b-ord">Inviato</span>';
+    const ultimo = esport.map(v=>v.r.esportato_il).sort().pop();
+    const sub = S.expFmt==='unico' ? `${voci.length} articoli` : `${nomeSettore(gr.settore)} · ${voci.length} articoli`;
+    const aperto = !!S.expOpen[k];
+    const f=S.fornitori.find(x=>x.nome===gr.forn);
+    const righeHtml = voci.map(v=>{
+      const r=v.r, umOpts=[...new Set([...(umDelSettore(r.settore)), ...umBase, r.qta_um].filter(Boolean))];
+      return `<div style="display:flex;align-items:center;gap:9px;padding:9px 0;border-top:1px solid var(--line)">
+        <div style="flex:1;min-width:0"><div style="font-weight:600">${esc(r.nome_snapshot)}</div>
+          ${r.da_riesportare?'<div style="font-size:11.5px;color:#a9660a;font-weight:600;margin-top:2px">↻ modificato dopo l’invio</div>':''}</div>
+        <div class="qty"><input type="number" inputmode="decimal" step="any" min="0" value="${r.quantita??''}" data-eq="${r.id}" style="width:64px">
+          <select data-eum="${r.id}">${umOpts.map(u=>`<option ${(r.qta_um)===u?'selected':''}>${esc(u)}</option>`).join('')}</select></div>
+      </div>`;
+    }).join('');
+    return `<div class="card" style="padding:0;overflow:hidden;margin-bottom:10px">
+      <div data-tog="${k}" style="display:flex;align-items:center;gap:10px;padding:13px 14px;cursor:pointer">
+        <div style="flex:1;min-width:0"><div style="font-weight:700">${esc(gr.forn)}</div>
+          <div class="muted" style="font-size:12px">${sub}${ultimo?' · inviato '+new Date(ultimo).toLocaleString('it-IT',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}):''}</div></div>
+        ${chip}<span class="muted">${aperto?'▾':'›'}</span>
+      </div>
+      ${disall?`<div style="margin:0 14px 12px;background:var(--warn-soft,#fbe7e1);border:1px solid #efc6ba;border-radius:10px;padding:10px 11px;font-size:12.5px;color:#7a1a05"><b style="color:var(--warn)">Modificato dopo l’invio.</b> Il PDF a ${esc(gr.forn)} non è più aggiornato.<div><button class="btn" data-rg="${k}" style="margin-top:7px;padding:6px 11px;font-size:12px">↻ Rigenera e reinvia</button></div></div>`:''}
+      ${aperto?`<div style="border-top:1px solid var(--line);padding:4px 14px 13px">
+        ${righeHtml}
+        <div style="display:flex;gap:7px;margin-top:12px">
+          <button class="btn ghost" data-pdf="${k}" style="flex:1;padding:9px">📄 Salva</button>
+          <button class="btn" data-send="${k}" style="flex:1;padding:9px">📤 Invia</button>
+          ${f&&f.email?`<button class="btn ghost" data-mail="${k}" style="padding:9px 13px">✉️</button>`:''}
+        </div></div>`:''}
+    </div>`;
+  }).join('') + `<button class="btn ghost full" id="riep-back" style="margin-top:4px">← Modifica selezione</button>`;
+
+  const grp=g;
+  const ordiniDi=(gr)=> S.expFmt==='unico' ? S.expOrdini : S.expOrdini.filter(o=>o.settore===gr.settore);
+  async function segnaInviati(voci){
+    const now=new Date().toISOString(); const ids=voci.map(v=>v.r.id);
+    voci.forEach(v=>{ v.r.ordinato=true; v.r.ordinato_il=v.r.ordinato_il||now; v.r.esportato_il=now; v.r.da_riesportare=false; });
+    await sb.from('ord_righe').update({ordinato:true, ordinato_il:now, esportato_il:now, da_riesportare:false}).in('id',ids);
+  }
+  $('#main').querySelectorAll('[data-tog]').forEach(h=>h.onclick=()=>{ S.expOpen[h.dataset.tog]=!S.expOpen[h.dataset.tog]; renderRiep(); });
+  const bk=$('#riep-back'); if(bk) bk.onclick=()=>vistaExport();
+  $('#main').querySelectorAll('[data-eq]').forEach(inp=>inp.onchange=async e=>{
+    const r=S.expR[inp.dataset.eq]; const v=e.target.value===''?null:Number(e.target.value);
+    r.quantita=v; if(r.ordinato) r.da_riesportare=true;
+    await sb.from('ord_righe').update({quantita:v, da_riesportare:r.da_riesportare||false}).eq('id',r.id);
+    renderRiep();
+  });
+  $('#main').querySelectorAll('[data-eum]').forEach(sl=>sl.onchange=async e=>{
+    const r=S.expR[sl.dataset.eum]; r.qta_um=e.target.value; if(r.ordinato) r.da_riesportare=true;
+    await sb.from('ord_righe').update({qta_um:r.qta_um, da_riesportare:r.da_riesportare||false}).eq('id',r.id);
+    renderRiep();
+  });
+  $('#main').querySelectorAll('[data-pdf]').forEach(b=>b.onclick=()=>{ const gr=grp[b.dataset.pdf]; generaPDF(gr.forn, gr.voci, 'save', ordiniDi(gr), S.expFmt==='unico'); });
+  $('#main').querySelectorAll('[data-send]').forEach(b=>b.onclick=async()=>{ const gr=grp[b.dataset.send]; generaPDF(gr.forn, gr.voci, 'share', ordiniDi(gr), S.expFmt==='unico'); await segnaInviati(gr.voci); toast('Inviato · '+gr.forn); renderRiep(); });
+  $('#main').querySelectorAll('[data-mail]').forEach(b=>b.onclick=async()=>{ const gr=grp[b.dataset.mail]; const f=S.fornitori.find(x=>x.nome===gr.forn); generaPDF(gr.forn, gr.voci,'save', ordiniDi(gr), S.expFmt==='unico'); apriMail(f); await segnaInviati(gr.voci); toast('PDF pronto · email a '+gr.forn); renderRiep(); });
+  $('#main').querySelectorAll('[data-rg]').forEach(b=>b.onclick=async()=>{ const gr=grp[b.dataset.rg]; generaPDF(gr.forn, gr.voci,'share', ordiniDi(gr), S.expFmt==='unico'); await segnaInviati(gr.voci); toast('Rigenerato e reinviato · '+gr.forn); renderRiep(); });
+}
+
 
 function ordineDiRiga(r){ return S.ordini.find(o=>o.id===r.ordine_id); }
 
@@ -1749,22 +1914,26 @@ function generaPDF(fornitore, voci, modo, ordini, dividiPerReparto){
    ============================================================ */
 async function vistaArchivio(){
   S.view='archivio'; $('#savebar').classList.add('hide'); $('#btn-back').classList.remove('hide'); $('#sector-tabs').innerHTML='';
-  $('#h-title').textContent='Archivio ordini';
-  $('#h-sub').textContent='Quanto è stato ordinato e ricevuto, e quando';
-  const a30 = new Date(Date.now()-30*86400000).toISOString().slice(0,10);
-  // gli operatori vedono solo i propri settori
-  const settoriVisibili = vedeListino() ? ['cucina','pizzeria','sala_vini','bar'] : (S.user.settori||[]);
+  const eco = vedeListino();
+  $('#h-title').textContent = eco ? 'Archivio e andamento' : 'Archivio ordini';
+  $('#h-sub').textContent = eco ? 'Quantità ordinate/ricevute e andamento economico' : 'Quanto è stato ordinato e ricevuto, e quando';
+  const a60 = new Date(Date.now()-60*86400000).toISOString().slice(0,10);
+  const settoriVisibili = eco ? ['cucina','pizzeria','sala_vini','bar'] : (S.user.settori||[]);
   $('#main').innerHTML = `
     <div class="card">
       <label class="f"><span>Articolo (anche parte del nome)</span>
         <input class="inp" id="ar-q" placeholder="es. pomodoro cherry"></label>
       <div class="grid2">
-        <label class="f"><span>Dal</span><input class="inp" type="date" id="ar-d1" value="${a30}"></label>
+        <label class="f"><span>Dal</span><input class="inp" type="date" id="ar-d1" value="${a60}"></label>
         <label class="f"><span>Al</span><input class="inp" type="date" id="ar-d2" value="${oggi()}"></label>
       </div>
-      <label class="f"><span>Settore</span><select class="inp" id="ar-set">
-        <option value="">${vedeListino()?'Tutti':'Tutti i miei settori'}</option>
-        ${settoriVisibili.map(s=>`<option value="${s}">${nomeSettore(s)}</option>`).join('')}</select></label>
+      <div class="grid2">
+        <label class="f"><span>Settore</span><select class="inp" id="ar-set">
+          <option value="">${eco?'Tutti':'Tutti i miei settori'}</option>
+          ${settoriVisibili.map(s=>`<option value="${s}">${nomeSettore(s)}</option>`).join('')}</select></label>
+        ${eco?`<label class="f"><span>Evidenzia scostamento oltre</span><select class="inp" id="ar-sog">
+          <option value="0">Mostra tutto</option><option value="5">± 5%</option><option value="10" selected>± 10%</option><option value="15">± 15%</option></select></label>`:''}
+      </div>
       <button class="btn full" id="ar-go">🔎 Cerca</button>
     </div>
     <div id="ar-res"></div>`;
@@ -1773,13 +1942,14 @@ async function vistaArchivio(){
 
   async function cerca(){
     const q=$('#ar-q').value.trim(), d1=$('#ar-d1').value, d2=$('#ar-d2').value, set=$('#ar-set').value;
+    const sog = eco ? Number($('#ar-sog').value) : null;
     const res=$('#ar-res'); res.innerHTML='<p class="muted">Cerco…</p>';
     let sel = sb.from('ord_righe').select('*, ord_ordini!inner(data,settore,stato,eliminato_il,creato_nome)')
       .is('ord_ordini.eliminato_il',null);
     if(d1) sel = sel.gte('ord_ordini.data', d1);
     if(d2) sel = sel.lte('ord_ordini.data', d2);
     if(set) sel = sel.eq('ord_ordini.settore', set);
-    else if(!vedeListino()) sel = sel.in('ord_ordini.settore', settoriVisibili);
+    else if(!eco) sel = sel.in('ord_ordini.settore', settoriVisibili);
     if(q)   sel = sel.ilike('nome_snapshot', '%'+q+'%');
     const { data, error } = await sel;
     if(error){ res.innerHTML='<p class="muted" style="color:var(--warn)">Errore: '+esc(error.message)+'</p>'; return; }
@@ -1789,17 +1959,57 @@ async function vistaArchivio(){
     const per = {};
     righe.forEach(r=>{
       const k = r.nome_snapshot + '||' + (r.qta_um||'');
-      per[k] = per[k] || { nome:r.nome_snapshot, um:r.qta_um||'', ordinato:0, ricevuto:0, righe:[] };
+      per[k] = per[k] || { nome:r.nome_snapshot, um:r.qta_um||'', ordinato:0, ricevuto:0, righe:[], punti:[], ultimo:null };
       per[k].ordinato += Number(r.quantita||0);
       per[k].ricevuto += Number(r.ricevuto||0);
       per[k].righe.push(r);
     });
-    const gruppi = Object.values(per).sort((a,b)=>b.ricevuto-a.ricevuto || b.ordinato-a.ordinato);
 
-    res.innerHTML = `
-      <h3 style="margin:6px 0 10px;font-size:14px">${gruppi.length} ${gruppi.length===1?'articolo':'articoli'} · ${dataIT(d1)} → ${dataIT(d2)}</h3>
-      ${gruppi.map((g,i)=>`
-        <div class="card">
+    // livello economico: solo chi vede il listino
+    let spesoReale=0, attesoListino=0, confrontabili=0;
+    if(eco){
+      righe.forEach(r=>{
+        if(r.prezzo_ric_totale==null || !(Number(r.ricevuto)>0)) return;
+        const a=S.articoli.find(x=>x.id===r.articolo_id);
+        const sc=calcScostamento(r,a);
+        spesoReale += Number(r.prezzo_ric_totale||0);
+        if(sc && sc.comparabile){ attesoListino += sc.snap*Number(r.ricevuto||0); confrontabili++; }
+        const k=r.nome_snapshot+'||'+(r.qta_um||'');
+        if(per[k] && sc){ per[k].punti.push({ data:r.ord_ordini.data, unit:sc.unit, scost:sc.comparabile?sc.scost:null }); }
+      });
+      Object.values(per).forEach(g=>{ g.punti.sort((a,b)=>a.data.localeCompare(b.data)); g.ultimo = g.punti.length?g.punti[g.punti.length-1]:null; });
+    }
+    const diff = spesoReale-attesoListino, diffPct = attesoListino>0 ? diff/attesoListino*100 : null;
+
+    let gruppi = Object.values(per);
+    if(eco){
+      gruppi.sort((a,b)=>{
+        const sa=a.ultimo&&a.ultimo.scost!=null?Math.abs(a.ultimo.scost):-1;
+        const sbv=b.ultimo&&b.ultimo.scost!=null?Math.abs(b.ultimo.scost):-1;
+        return sbv-sa || b.ricevuto-a.ricevuto;
+      });
+    } else {
+      gruppi.sort((a,b)=>b.ricevuto-a.ricevuto || b.ordinato-a.ordinato);
+    }
+
+    const kpi = (eco && spesoReale>0) ? `
+      <div class="card" style="text-align:center">
+        <div class="muted">Spesa reale nel periodo (IVA escl.)</div>
+        <div class="dsp" style="font-size:26px;font-weight:700">€ ${numIT(spesoReale)}</div>
+        ${diffPct!=null?`<div style="margin-top:4px">vs listino € ${numIT(attesoListino)} · <b style="color:${diff>0?'var(--warn)':'var(--acc)'}">${diff>0?'+':''}${numIT(diff)} € (${diffPct>0?'+':''}${diffPct.toFixed(1)}%)</b></div>
+          <div class="muted" style="font-size:11px;margin-top:3px">confronto su ${confrontabili} ricezioni con unità allineata al listino</div>`:'<div class="muted" style="margin-top:4px">nessuna ricezione confrontabile col listino</div>'}
+      </div>` : '';
+
+    res.innerHTML = kpi + `
+      <h3 style="margin:10px 0 10px;font-size:14px">${gruppi.length} ${gruppi.length===1?'articolo':'articoli'} · ${dataIT(d1)} → ${dataIT(d2)}</h3>
+      ${gruppi.map((g,i)=>{
+        const u=g.ultimo;
+        const over = eco && u && u.scost!=null && sog>0 && Math.abs(u.scost)>=sog;
+        const ecoLine = (eco && u) ? `<div class="art-listino" style="margin-top:8px">
+            <span>💶 <b>€ ${numIT(u.unit)}</b>/${esc(g.um)}</span>
+            ${u.scost!=null?`<span style="font-weight:700;color:${u.scost>0?'var(--warn)':'var(--acc)'}">${u.scost>0?'+':''}${u.scost.toFixed(1)}%</span>`:'<span class="muted">non confrontabile</span>'}
+            ${over?'<span class="badge b-warn">oltre soglia</span>':''}</div>` : '';
+        return `<div class="card">
           <div style="display:flex;align-items:baseline;gap:8px">
             <div style="flex:1;font-weight:600">${esc(g.nome)}</div>
             <div style="text-align:right">
@@ -1807,125 +2017,32 @@ async function vistaArchivio(){
               <div class="muted" style="font-size:11.5px">ricevuti · ordinati ${g.ordinato.toLocaleString('it-IT')} ${esc(g.um)}</div>
             </div>
           </div>
+          ${ecoLine}
           <button class="chip" data-det="${i}" style="margin-top:8px">Dettaglio (${g.righe.length} ordini)</button>
           <div id="det-${i}" class="hide" style="margin-top:8px">
             ${g.righe.sort((x,y)=>x.ord_ordini.data.localeCompare(y.ord_ordini.data)).map(r=>{
               const rich = r.qta_richiesta!=null ? r.qta_richiesta : r.quantita;
               const ric  = r.ricevuto!=null ? r.ricevuto : '—';
               const stato = r.consegnato?'<span style="color:var(--acc)">ricevuto</span>':r.ordinato?'<span style="color:var(--ord)">ordinato</span>':'<span style="color:var(--warn)">non ordinato</span>';
+              let prezzo='';
+              if(eco && r.prezzo_ric_totale!=null && Number(r.ricevuto)>0){
+                const a=S.articoli.find(x=>x.id===r.articolo_id); const sc=calcScostamento(r,a);
+                if(sc) prezzo = ` · € ${numIT(sc.unit)}/${esc(umRic(r))}${sc.comparabile?` <span style="color:${sc.scost>0?'var(--warn)':'var(--acc)'}">${sc.scost>0?'+':''}${sc.scost.toFixed(1)}%</span>`:''}`;
+              }
               return `<div style="padding:6px 0;border-top:1px solid var(--line);font-size:13.5px">
                 <b>${dataIT(r.ord_ordini.data)}</b> · ${nomeSettore(r.ord_ordini.settore)}${r.fornitore?' · '+esc(r.fornitore):''}
-                <div class="muted" style="margin-top:2px">richiesti <b>${rich}</b> → ordinati <b>${r.quantita??0}</b> ${esc(r.qta_um||'')} → ricevuti <b>${ric}</b> ${esc(umRic(r))} · ${stato}</div>
+                <div class="muted" style="margin-top:2px">richiesti <b>${rich}</b> → ordinati <b>${r.quantita??0}</b> ${esc(r.qta_um||'')} → ricevuti <b>${ric}</b> ${esc(umRic(r))} · ${stato}${prezzo}</div>
               </div>`;
             }).join('')}
           </div>
-        </div>`).join('')}`;
+        </div>`;
+      }).join('')}`;
     res.querySelectorAll('[data-det]').forEach(b=>b.onclick=()=>{
       const d=document.getElementById('det-'+b.dataset.det); d.classList.toggle('hide');
     });
   }
 }
 
-/* ============================================================
-   ANDAMENTO ECONOMICO — prezzi reali vs listino, scostamenti
-   ============================================================ */
-async function vistaAndamento(){
-  S.view='andamento'; $('#savebar').classList.add('hide'); $('#btn-back').classList.remove('hide'); $('#sector-tabs').innerHTML='';
-  $('#h-title').textContent='Andamento economico'; $('#h-sub').textContent='Prezzi reali a confronto col listino (IVA esclusa)';
-  const a90 = new Date(Date.now()-90*86400000).toISOString().slice(0,10);
-  $('#main').innerHTML = `
-    <div class="card">
-      <div class="grid2">
-        <label class="f"><span>Dal</span><input class="inp" type="date" id="an-d1" value="${a90}"></label>
-        <label class="f"><span>Al</span><input class="inp" type="date" id="an-d2" value="${oggi()}"></label>
-      </div>
-      <label class="f"><span>Soglia scostamento da evidenziare</span>
-        <select class="inp" id="an-sog"><option value="5">± 5%</option><option value="10">± 10%</option><option value="15">± 15%</option><option value="0">Mostra tutto</option></select></label>
-      <button class="btn full" id="an-go">🔎 Analizza</button>
-    </div>
-    <div id="an-res"></div>`;
-  $('#an-go').onclick=analizza;
-
-  async function analizza(){
-    const d1=$('#an-d1').value, d2=$('#an-d2').value, sog=Number($('#an-sog').value);
-    const res=$('#an-res'); res.innerHTML='<p class="muted">Analizzo…</p>';
-    let sel = sb.from('ord_righe').select('*, ord_ordini!inner(data,settore,eliminato_il)')
-      .is('ord_ordini.eliminato_il',null).not('prezzo_ric_totale','is',null).gt('ricevuto',0);
-    if(d1) sel=sel.gte('ord_ordini.data',d1);
-    if(d2) sel=sel.lte('ord_ordini.data',d2);
-    const { data, error } = await sel;
-    if(error){ res.innerHTML='<p class="muted" style="color:var(--warn)">Errore: '+esc(error.message)+'</p>'; return; }
-    const righe=data||[];
-    if(!righe.length){ res.innerHTML='<div class="empty">Nessun prezzo di ricezione registrato in questo periodo.</div>'; return; }
-
-    // KPI: speso reale vs atteso a listino (solo righe confrontabili per l'atteso)
-    let spesoReale=0, attesoListino=0, confrontabili=0;
-    righe.forEach(r=>{
-      const a=S.articoli.find(x=>x.id===r.articolo_id);
-      const sc=calcScostamento(r,a);
-      spesoReale += Number(r.prezzo_ric_totale||0);
-      if(sc && sc.comparabile){ attesoListino += sc.snap*Number(r.ricevuto||0); confrontabili++; }
-    });
-    const diff = spesoReale-attesoListino;
-    const diffPct = attesoListino>0 ? diff/attesoListino*100 : null;
-
-    // per articolo: ultimo prezzo, scostamento, storico
-    const per={};
-    righe.forEach(r=>{
-      const a=S.articoli.find(x=>x.id===r.articolo_id);
-      const sc=calcScostamento(r,a);
-      const k=r.nome_snapshot;
-      per[k]=per[k]||{nome:k, um:umRic(r), punti:[]};
-      if(!per[k].um) per[k].um=umRic(r);
-      per[k].punti.push({ data:r.ord_ordini.data, forn:r.fornitore, unit:sc?sc.unit:null, snap:sc?sc.snap:null, um:umRic(r),
-        scost:sc&&sc.comparabile?sc.scost:null, comparabile:!!(sc&&sc.comparabile) });
-    });
-    const articoli=Object.values(per).map(g=>{
-      g.punti.sort((a,b)=>a.data.localeCompare(b.data));
-      g.ultimo=g.punti[g.punti.length-1];
-      return g;
-    });
-    // ordina per scostamento assoluto dell'ultimo prezzo
-    const evid = articoli.filter(g=>g.ultimo.scost!=null && (sog===0 || Math.abs(g.ultimo.scost)>=sog))
-                         .sort((a,b)=>Math.abs(b.ultimo.scost)-Math.abs(a.ultimo.scost));
-
-    res.innerHTML = `
-      <div class="card" style="text-align:center">
-        <div class="muted">Spesa reale nel periodo (IVA escl.)</div>
-        <div class="dsp" style="font-size:26px;font-weight:700">€ ${numIT(spesoReale)}</div>
-        ${diffPct!=null?`<div style="margin-top:4px">vs listino € ${numIT(attesoListino)} · <b style="color:${diff>0?'var(--warn)':'var(--acc)'}">${diff>0?'+':''}${numIT(diff)} € (${diffPct>0?'+':''}${diffPct.toFixed(1)}%)</b></div>
-          <div class="muted" style="font-size:11px;margin-top:3px">confronto su ${confrontabili} ricezioni con unità allineata al listino</div>`:'<div class="muted" style="margin-top:4px">nessuna ricezione confrontabile col listino</div>'}
-      </div>
-      <h3 style="margin:14px 0 8px;font-size:14px">Scostamenti oltre soglia (${evid.length})</h3>
-      ${evid.length?evid.map((g,i)=>{
-        const u=g.ultimo, seg=u.scost>0?'+':'', col=u.scost>0?'var(--warn)':'var(--acc)';
-        return `<div class="card">
-          <div style="display:flex;align-items:baseline;gap:8px">
-            <div style="flex:1;font-weight:600">${esc(g.nome)}</div>
-            <div style="text-align:right"><b style="color:${col};font-size:17px">${seg}${u.scost.toFixed(1)}%</b>
-              <div class="muted" style="font-size:11.5px">€ ${numIT(u.unit)} vs listino € ${numIT(u.snap)}</div></div>
-          </div>
-          <button class="chip" data-st="${articoli.indexOf(g)}" style="margin-top:8px">Storico prezzi (${g.punti.length})</button>
-          <div id="st-${articoli.indexOf(g)}" class="hide" style="margin-top:8px">
-            ${g.punti.map(p=>`<div style="padding:5px 0;border-top:1px solid var(--line);font-size:13px">
-              <b>${dataIT(p.data)}</b>${p.forn?' · '+esc(p.forn):''} — € ${numIT(p.unit)}/${esc(g.um)}
-              ${p.comparabile?` · <span style="color:${p.scost>0?'var(--warn)':'var(--acc)'}">${p.scost>0?'+':''}${p.scost.toFixed(1)}%</span>`:' · <span class="muted">non confrontabile</span>'}
-            </div>`).join('')}
-          </div>
-        </div>`;
-      }).join(''):'<div class="empty">Nessuno scostamento oltre la soglia scelta.</div>'}
-      <h3 style="margin:14px 0 8px;font-size:14px">Tutti gli articoli con prezzo ricevuto (${articoli.length})</h3>
-      ${articoli.sort((a,b)=>a.nome.localeCompare(b.nome)).map(g=>{
-        const u=g.ultimo;
-        return `<div style="padding:8px 0;border-bottom:1px solid var(--line);display:flex;gap:8px;align-items:baseline">
-          <div style="flex:1">${esc(g.nome)}</div>
-          <div class="muted">€ ${numIT(u.unit)}/${esc(g.um)}</div>
-          ${u.scost!=null?`<b style="color:${u.scost>0?'var(--warn)':'var(--acc)'};min-width:56px;text-align:right">${u.scost>0?'+':''}${u.scost.toFixed(1)}%</b>`:'<span class="muted" style="min-width:56px;text-align:right">—</span>'}
-        </div>`;
-      }).join('')}`;
-    res.querySelectorAll('[data-st]').forEach(b=>b.onclick=()=>{ document.getElementById('st-'+b.dataset.st).classList.toggle('hide'); });
-  }
-}
 
 /* ============================================================
    ANAGRAFICA FORNITORI
