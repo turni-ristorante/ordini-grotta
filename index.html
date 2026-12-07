@@ -1462,8 +1462,8 @@ function schedaArticolo(a, done){
 /* ---------------- UTENTI (solo manager) ---------------- */
 async function vistaUtenti(){
   S.view='utenti'; $('#savebar').classList.add('hide'); $('#btn-back').classList.remove('hide'); $('#sector-tabs').innerHTML='';
-  $('#h-title').textContent='Utenti e accessi'; $('#h-sub').textContent='Chi vede cosa';
-  const { data } = await sb.from('ord_utenti').select('*').order('id');
+  $('#h-title').textContent='Utenti e accessi'; $('#h-sub').textContent='I 6 accessi: reparti e ruoli';
+  const { data } = await sb.from('ord_utenti').select('*').not('slug','is',null).order('id');
   $('#main').innerHTML = '<button class="btn full" id="btn-addu" style="margin-bottom:10px">＋ Nuovo utente</button>' +
     (data||[]).map(u=>`<div class="card" data-u="${u.id}" style="cursor:pointer;display:flex;align-items:center;gap:10px">
       <div style="flex:1">
