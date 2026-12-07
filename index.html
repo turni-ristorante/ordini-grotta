@@ -119,6 +119,26 @@ label.f>span{display:block;font-size:11px;text-transform:uppercase;letter-spacin
 .umrow{display:flex;gap:8px;align-items:center;background:#fff;border:1px solid var(--line);border-radius:9px;padding:8px 10px;margin-bottom:6px}
 .umrow span{flex:1;font-weight:600}
 @media(min-width:700px){ .ov{align-items:center;padding:20px} .sheet{border-radius:16px} }
+/* --- login accessi (passo 4 leggero) --- */
+.lg-shared{display:flex;gap:8px;align-items:flex-start;background:var(--amb-soft);border:1px solid #ecd9b0;color:#6b4800;border-radius:11px;padding:10px 12px;font-size:12.5px;margin-bottom:16px}
+.lg-lab{font-size:10.5px;text-transform:uppercase;letter-spacing:.07em;color:var(--mut);font-weight:700;margin:2px 0 9px}
+.lg-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.lg-tile{background:var(--card);border:1.5px solid var(--line);border-radius:14px;padding:16px 12px;text-align:center}
+.lg-tile .ic{font-size:27px;line-height:1}
+.lg-tile .nm{font-weight:700;font-size:14px;margin-top:8px}
+.lg-roles{display:flex;flex-direction:column;gap:9px}
+.lg-role{display:flex;align-items:center;gap:11px;background:var(--card);border:1.5px solid var(--line);border-radius:13px;padding:13px 14px;text-align:left;width:100%}
+.lg-role .ic{font-size:20px}.lg-role .nm{font-weight:700;font-size:14.5px}
+.lg-pinhead{display:flex;align-items:center;gap:11px;margin-bottom:4px}
+.lg-pinic{width:46px;height:46px;border-radius:12px;background:var(--acc-soft);display:grid;place-items:center;font-size:23px}
+.lg-dots{display:flex;gap:12px;justify-content:center;margin:22px 0 20px}
+.lg-dot{width:15px;height:15px;border-radius:50%;border:2px solid var(--acc);background:transparent}
+.lg-dot.full{background:var(--acc)}
+.lg-dot.err{border-color:var(--warn);background:var(--warn)}
+.lg-keys{display:grid;grid-template-columns:repeat(3,1fr);gap:11px}
+.lg-key{height:58px;border-radius:13px;background:var(--card);border:1.5px solid var(--line);font-weight:700;font-size:23px;color:var(--ink)}
+.lg-key.ghost{background:transparent;border:0;font-size:14px;font-weight:600;color:var(--mut)}
+.lg-remember{display:flex;align-items:center;gap:8px;margin-top:16px;font-size:12.5px;color:var(--mut)}
 </style>
 </head>
 <body>
@@ -127,12 +147,7 @@ label.f>span{display:block;font-size:11px;text-transform:uppercase;letter-spacin
   <main style="padding-top:60px;max-width:380px">
     <h1 class="dsp" style="font-size:26px">Ordini</h1>
     <p class="muted" style="margin:6px 0 24px">Grotta Marcello</p>
-    <div class="card">
-      <label class="f"><span>Codice personale</span>
-        <input class="inp" id="in-code" type="text" autocomplete="off"></label>
-      <button class="btn full" id="btn-login">Entra</button>
-      <p id="login-err" class="muted hide" style="color:var(--warn);margin:10px 0 0"></p>
-    </div>
+    <div id="login-box"></div>
   </main>
 </div>
 
@@ -228,35 +243,82 @@ const haRigheOrdinate = () => Object.values(S.righe).some(r=>r.ordinato);
 // cancellazione: manager sempre; creatore finche' nessuna riga e' stata ordinata
 const puoCancellare = o => isMgr() || (isProprietario(o) && !haRigheOrdinate());
 
-/* ---------------- LOGIN ---------------- */
-function ricordaCodice(cod){
-  try{ localStorage.setItem('gm_ordini_code',cod); }catch(e){}
-  try{ sessionStorage.setItem('gm_ordini_code',cod); }catch(e){}
+/* ---------------- LOGIN (accesso per reparto/ruolo) ---------------- */
+const ACCESSI=[
+  {slug:'cucina',       nm:'Cucina',              ic:'🍳', tipo:'reparto'},
+  {slug:'pizzeria',     nm:'Pizzeria',            ic:'🍕', tipo:'reparto'},
+  {slug:'sala_vini',    nm:'Sala e vini',         ic:'🍷', tipo:'reparto'},
+  {slug:'bar',          nm:'Bar',                 ic:'🍹', tipo:'reparto'},
+  {slug:'responsabile', nm:'Responsabile ordini', ic:'📋', tipo:'ruolo'},
+  {slug:'manager',      nm:'Manager',             ic:'⚙️', tipo:'ruolo'},
+];
+const INATTIVITA_MS = 15*60*1000;
+function ricorda(slug){ try{ localStorage.setItem('gm_ordini_slug',slug); }catch(e){} }
+function leggiRicordato(){ try{ return localStorage.getItem('gm_ordini_slug'); }catch(e){} return null; }
+function dimentica(){ try{ localStorage.removeItem('gm_ordini_slug'); }catch(e){} }
+
+function loginScelta(){
+  const box=$('#login-box');
+  const rep=ACCESSI.filter(a=>a.tipo==='reparto'), ruoli=ACCESSI.filter(a=>a.tipo==='ruolo');
+  box.innerHTML=`
+    <div class="lg-shared">🔒 <div><b>Postazione condivisa.</b> Esci quando hai finito; dopo un po' di inattività esce da sola.</div></div>
+    <div class="lg-lab">Reparti</div>
+    <div class="lg-grid">${rep.map(a=>`<button class="lg-tile" data-s="${a.slug}"><div class="ic">${a.ic}</div><div class="nm">${a.nm}</div></button>`).join('')}</div>
+    <div class="lg-lab" style="margin-top:16px">Gestione</div>
+    <div class="lg-roles">${ruoli.map(a=>`<button class="lg-role" data-s="${a.slug}"><span class="ic">${a.ic}</span><span class="nm">${a.nm}</span><span class="muted" style="margin-left:auto">›</span></button>`).join('')}</div>`;
+  box.querySelectorAll('[data-s]').forEach(b=>b.onclick=()=>loginPin(b.dataset.s));
 }
-function leggiCodice(){
-  try{ const c=localStorage.getItem('gm_ordini_code'); if(c) return c; }catch(e){}
-  try{ return sessionStorage.getItem('gm_ordini_code'); }catch(e){}
-  return null;
+function loginPin(slug){
+  const acc=ACCESSI.find(a=>a.slug===slug); let pin=''; const box=$('#login-box');
+  const draw=(err)=>{
+    box.innerHTML=`
+      <div class="lg-pinhead"><div class="lg-pinic">${acc.ic}</div><div><div class="dsp" style="font-size:19px;font-weight:700">${acc.nm}</div><div class="muted">Inserisci il PIN</div></div></div>
+      <div class="lg-dots">${[0,1,2,3,4,5].map(i=>`<div class="lg-dot ${err?'err':(i<pin.length?'full':'')}"></div>`).join('')}</div>
+      <div class="lg-keys">
+        ${[1,2,3,4,5,6,7,8,9].map(n=>`<button class="lg-key" data-k="${n}">${n}</button>`).join('')}
+        <button class="lg-key ghost" data-k="x">Annulla</button>
+        <button class="lg-key" data-k="0">0</button>
+        <button class="lg-key ghost" data-k="b">⌫</button>
+      </div>
+      <p id="login-err" class="muted hide" style="color:var(--warn);text-align:center;margin-top:10px"></p>
+      <label class="lg-remember"><input type="checkbox" id="lg-rem"> Resta connesso su questo dispositivo (solo se è il tuo)</label>`;
+    box.querySelectorAll('[data-k]').forEach(b=>b.onclick=async()=>{
+      const k=b.dataset.k;
+      if(k==='x'){ loginScelta(); return; }
+      if(k==='b'){ pin=pin.slice(0,-1); draw(false); return; }
+      if(pin.length>=6) return;
+      pin+=k;
+      if(pin.length===6){ await verificaPin(acc, pin, ()=>{ pin=''; draw(true); }); }
+      else draw(false);
+    });
+  };
+  draw(false);
 }
-function dimenticaCodice(){
-  try{ localStorage.removeItem('gm_ordini_code'); }catch(e){}
-  try{ sessionStorage.removeItem('gm_ordini_code'); }catch(e){}
+async function verificaPin(acc, pin, onErr){
+  const { data, error } = await sb.from('ord_utenti').select('*').eq('slug',acc.slug).eq('codice',pin).eq('attivo',true).maybeSingle();
+  if(error){ const e=$('#login-err'); if(e){ e.textContent='Database non raggiungibile: '+error.message; e.classList.remove('hide'); } return; }
+  if(!data){ onErr(); return; }
+  const c=$('#lg-rem'); if(c && c.checked) ricorda(acc.slug); else dimentica();
+  await entra(data);
 }
-$('#btn-login').onclick = async () => {
-  const cod = $('#in-code').value.trim();
-  if(!cod) return;
-  const { data, error } = await sb.from('ord_utenti').select('*').eq('codice',cod).eq('attivo',true).maybeSingle();
-  const e=$('#login-err');
-  if(error){ e.textContent='Non riesco a contattare il database: '+error.message; e.classList.remove('hide'); return; }
-  if(!data){ e.textContent='Codice non riconosciuto. Riprova.'; e.classList.remove('hide'); return; }
-  S.user=data; ricordaCodice(cod);
+async function entra(user){
+  S.user=user;
   $('#v-login').classList.add('hide'); $('#v-app').classList.remove('hide');
   await Promise.all([caricaArticoli(), caricaUM(), caricaChip(), caricaFornitori()]);
   if(isMgr()) svuotaCestinoVecchio();
   vistaOrdini();
-  if(vedeListino()) avvisaLibere();   // segnala i prodotti fuori anagrafica da valutare
+  if(vedeListino()) avvisaLibere();   // prodotti fuori anagrafica da valutare
   if(isOp()) mostraNovitaReparto();   // riassunti fine ordini/scarichi non ancora visti
-};
+  avviaInattivita();
+}
+/* uscita automatica dopo inattività (dispositivo condiviso) */
+let _inacT=null;
+function avviaInattivita(){
+  const reset=()=>{ clearTimeout(_inacT); _inacT=setTimeout(logoutAuto, INATTIVITA_MS); };
+  ['click','keydown','touchstart','mousemove'].forEach(ev=>document.addEventListener(ev,reset,{passive:true}));
+  reset();
+}
+async function logoutAuto(){ try{ await uscita(); }catch(e){} dimentica(); location.reload(); }
 async function contaLibereDaValutare(){
   const { data } = await sb.from('ord_righe').select('id').eq('libera',true).eq('valutata',false).gt('quantita',0);
   return (data||[]).length;
@@ -272,8 +334,15 @@ async function avvisaLibere(){
        <button class="btn" style="flex:1" id="m-ok">Vedi ora</button></div>`,
     sh=>{ sh.querySelector('#m-x').onclick=chiudiModal; sh.querySelector('#m-ok').onclick=()=>{ chiudiModal(); vistaDaValutare(); }; });
 }
-$('#in-code').addEventListener('keydown', e=>{ if(e.key==='Enter') $('#btn-login').click(); });
-window.addEventListener('load', ()=>{ const c=leggiCodice(); if(c){ $('#in-code').value=c; $('#btn-login').click(); }});
+window.addEventListener('load', async ()=>{
+  const slug=leggiRicordato();
+  if(slug){
+    const { data } = await sb.from('ord_utenti').select('*').eq('slug',slug).eq('attivo',true).maybeSingle();
+    if(data){ await entra(data); return; }
+    dimentica();
+  }
+  loginScelta();
+});
 // salva il lavoro se la pagina sta per chiudersi/aggiornarsi
 window.addEventListener('pagehide', ()=>{ if(S.dirty.size){ clearTimeout(_saveTimer); salvaAuto(); } });
 
@@ -342,7 +411,7 @@ function menu(){
   modal('Menu', v.map(([k,l])=>`<button class="btn ghost full" style="margin-bottom:8px" data-go="${k}">${l}</button>`).join(''),
     sh=>sh.querySelectorAll('[data-go]').forEach(b=>b.onclick=async()=>{
       chiudiModal();
-      if(b.dataset.go==='logout'){ await uscita(); dimenticaCodice(); location.reload(); return; }
+      if(b.dataset.go==='logout'){ await uscita(); dimentica(); location.reload(); return; }
       await uscita();
       ({ordini:vistaOrdini, archivio:vistaArchivio, valutare:vistaDaValutare, cestino:vistaCestino,
         anagrafica:vistaAnagrafica, fornitori:vistaFornitori, chip:vistaChip, um:vistaUM, utenti:vistaUtenti})[b.dataset.go]();
@@ -374,7 +443,7 @@ async function vistaOrdini(){
 
   $('#main').innerHTML = `<button class="btn full" id="btn-new" style="margin-bottom:8px">＋ Nuovo ordine</button>`
     + (vedeListino()?`<button class="btn ghost full" id="btn-exp" style="margin-bottom:12px">📄 Esporta ordini per fornitore</button>`:'')
-    + (isOp()?`<button class="btn ghost full hide" id="btn-novita" style="margin-bottom:12px">🔔 Novità <span class="nov-n" style="background:var(--viola);color:#fff;border-radius:999px;padding:1px 8px;font-size:12px;margin-left:4px">0</span></button>`:'')
+    + (isOp()?`<button class="btn ghost full hide" id="btn-novita" style="margin-bottom:12px">🔔 Novità <span class="nov-n" style="background:var(--acc);color:#fff;border-radius:999px;padding:1px 8px;font-size:12px;margin-left:4px">0</span></button>`:'')
     + lista;
   $('#btn-new').onclick = nuovoOrdine;
   if(vedeListino()) $('#btn-exp').onclick = vistaExport;
@@ -1056,7 +1125,7 @@ function rigaVariazione(v){
   return `<div class="card" style="box-shadow:inset 3px 0 0 var(--ord);margin-bottom:8px">
     <div style="font-weight:600">${esc(v.nome)}</div>
     <div style="font-size:13px;margin-top:3px">chiesto <b>${v.richiesta} ${esc(v.um||'')}</b> → ordinato <b style="color:${col}">${v.finale} ${esc(v.um||'')}</b></div>
-    ${v.motivo?`<div style="margin-top:6px;background:var(--viola-soft,#F2EAEF);border-radius:8px;padding:7px 9px;font-size:12.5px;color:var(--viola)">✎ Dagli acquisti: ${esc(v.motivo)}</div>`:''}
+    ${v.motivo?`<div style="margin-top:6px;background:var(--amb-soft);border-radius:8px;padding:7px 9px;font-size:12.5px;color:#6b4800">✎ Dagli acquisti: ${esc(v.motivo)}</div>`:''}
   </div>`;
 }
 function rigaMancante(m, parziale){
